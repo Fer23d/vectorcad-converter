@@ -1,3 +1,9 @@
+import nextEnv from "@next/env";
+
+const { loadEnvConfig } = nextEnv;
+
+loadEnvConfig(process.cwd(), process.env.NODE_ENV !== "production");
+
 function clean(value) {
   return String(value || "").trim().replace(/^[\"']|[\"']$/g, "");
 }
