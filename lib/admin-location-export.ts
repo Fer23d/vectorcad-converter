@@ -27,6 +27,7 @@ export const LOCATION_EXPORT_COLUMNS: Array<keyof FriendlyLocationExportRow> = [
 
 export function formatReportDate(value: string) {
   return new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
     day: "2-digit",
     month: "2-digit",
     year: "numeric",
