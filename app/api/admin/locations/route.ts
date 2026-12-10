@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { requireAdmin } from "@/lib/admin-auth";
+import { requireAdminWithMFA } from "@/lib/admin-auth";
 
 type LocationRow = {
   id: string;
@@ -14,7 +14,7 @@ type LocationRow = {
 };
 
 export async function GET(request: Request) {
-  const auth = await requireAdmin(request);
+  const auth = await requireAdminWithMFA(request);
   if ("response" in auth) return auth.response;
 
   const { data, error } = await auth.adminClient

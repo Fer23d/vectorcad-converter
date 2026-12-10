@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { normalizeCompany, normalizeCompanyPlan, planHasPremiumAccess } from "@/lib/access-control";
 import { normalizeAdminRole } from "@/lib/admin";
-import { requireAdmin } from "@/lib/admin-auth";
+import { requireAdminWithMFA } from "@/lib/admin-auth";
 import { buildAdminPlanIndex, listAllAuthUsers, type AdminBillingUserRow, type AdminCompanyRow, type AdminMembershipRow, type AdminProfileRow, type AdminSubscriptionRow } from "@/lib/admin-plan-resolution";
 
 function isMissingRelation(error: { code?: string; message?: string }) {
@@ -16,7 +16,7 @@ function isMissingAccessStatus(error: { code?: string; message?: string } | null
 }
 
 export async function GET(request: Request) {
-  const adminAuth = await requireAdmin(request);
+  const adminAuth = await requireAdminWithMFA(request);
   if ("response" in adminAuth) return adminAuth.response;
 
   const requestedCompany = normalizeCompany(new URL(request.url).searchParams.get("company"));

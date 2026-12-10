@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/admin-auth";
-import { requestAddress } from "@/lib/security/rate-limit";
+import { consumeRateLimit, requestAddress } from "@/lib/security/rate-limit";
+import { createSupabaseAuthServerClient } from "@/lib/supabase/server";
 import { recordSecurityEvent } from "@/lib/security/security-events";
 
 type MfaAdminFactor = {
@@ -32,6 +33,22 @@ export async function POST(request: Request) {
   const adminAuth = await requireAdmin(request);
   if ("response" in adminAuth) return adminAuth.response;
 
+  const limit = await consumeRateLimit(`auth:mfa:reset:user:${adminAuth.user.id}`, 5, 60 * 60 * 1000, { failureMode: "closed" });
+  if (!limit.allowed) {
+    await recordSecurityEvent({
+      eventType: "MFA_RESET",
+      success: false,
+      userId: adminAuth.user.id,
+      ip: requestAddress(request),
+      userAgent: request.headers.get("user-agent"),
+      metadata: { reason: "RATE_LIMITED" },
+    });
+    return NextResponse.json(
+      { error: "Muitas tentativas. Aguarde antes de tentar novamente." },
+      { status: 429, headers: { "Retry-After": String(limit.retryAfterSeconds || 3600) } },
+    );
+  }
+
   const body = await request.json().catch(() => ({}));
   const requestedFactorId = typeof body.factorId === "string" ? body.factorId.trim() : "";
 
@@ -52,6 +69,28 @@ export async function POST(request: Request) {
   }
 
   const totpFactors = ownTotpFactors(data?.factors);
+
+  // Removing a verified authenticator requires proof of the current second factor (AAL2).
+  // A password-only (AAL1) session may only clear an unfinished, unverified enrollment.
+  const hasVerifiedFactor = totpFactors.some((factor) => factor.status === "verified");
+  if (hasVerifiedFactor) {
+    const authClient = createSupabaseAuthServerClient(adminAuth.token);
+    const { data: aal, error: aalError } = await authClient.auth.mfa.getAuthenticatorAssuranceLevel(adminAuth.token);
+    if (aalError || aal?.currentLevel !== "aal2") {
+      await recordSecurityEvent({
+        eventType: "MFA_RESET",
+        success: false,
+        userId: adminAuth.user.id,
+        ip: requestAddress(request),
+        userAgent: request.headers.get("user-agent"),
+        metadata: { reason: aalError ? "AAL_LOOKUP_FAILED" : "AAL2_REQUIRED", currentLevel: aal?.currentLevel || null },
+      });
+      return NextResponse.json(
+        { error: "Confirme o código do seu autenticador atual antes de redefinir o MFA.", code: "MFA_REQUIRED" },
+        { status: 403 },
+      );
+    }
+  }
   const factorsToRemove = requestedFactorId
     ? totpFactors.filter((factor) => factor.id === requestedFactorId)
     : totpFactors;

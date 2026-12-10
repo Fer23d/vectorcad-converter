@@ -35,7 +35,7 @@ describe("admin overview user access status compatibility", () => {
     };
 
     vi.doMock("@/lib/admin-auth", () => ({
-      requireAdmin: vi.fn().mockResolvedValue({
+      requireAdminWithMFA: vi.fn().mockResolvedValue({
         adminClient,
         role: "ADMIN",
         user: { id: "admin-1", email: "admin@example.com", user_metadata: {} },

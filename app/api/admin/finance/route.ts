@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { normalizeCompanyPlan, type CompanyPlan } from "@/lib/access-control";
 import { getBillingPlan } from "@/lib/billing";
-import { requireAdmin } from "@/lib/admin-auth";
+import { requireAdminWithMFA } from "@/lib/admin-auth";
 import { buildAdminPlanIndex, isActiveSubscription, listAllAuthUsers, type AdminBillingUserRow, type AdminCompanyRow, type AdminMembershipRow, type AdminProfileRow, type AdminSubscriptionRow } from "@/lib/admin-plan-resolution";
 
 type PlanUsage = { plan: CompanyPlan; users: number; subscriptions: number; revenue: number; estimatedRevenue: number; projects: number; dailyUsage: number; daily3d: number };
@@ -18,7 +18,7 @@ function monthLabel(key: string) {
 }
 
 export async function GET(request: Request) {
-  const adminAuth = await requireAdmin(request);
+  const adminAuth = await requireAdminWithMFA(request);
   if ("response" in adminAuth) return adminAuth.response;
   const { adminClient } = adminAuth;
 

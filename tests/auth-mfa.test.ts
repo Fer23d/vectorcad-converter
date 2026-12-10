@@ -108,6 +108,8 @@ async function loadMfaReset(options: {
   requireAdminResult?: unknown;
   factors?: Array<{ id: string; factor_type: string; status: string }>;
   listError?: { name?: string; message?: string } | null;
+  aal?: string;
+  rateLimited?: boolean;
   deleteError?: { name?: string; message?: string } | null;
 }) {
   vi.resetModules();
@@ -133,7 +135,17 @@ async function loadMfaReset(options: {
     }),
   }));
   vi.doMock("@/lib/security/security-events", () => ({ recordSecurityEvent }));
-  vi.doMock("@/lib/security/rate-limit", () => ({ requestAddress: () => "203.0.113.10" }));
+  vi.doMock("@/lib/security/rate-limit", () => ({
+    requestAddress: () => "203.0.113.10",
+    consumeRateLimit: vi.fn().mockResolvedValue(options.rateLimited
+      ? { allowed: false, remaining: 0, retryAfterSeconds: 120, backend: "shared", degraded: false, reason: "RATE_LIMIT_EXCEEDED" }
+      : { allowed: true, remaining: 4, retryAfterSeconds: 0, backend: "shared", degraded: false, reason: "RATE_LIMIT_OK" }),
+  }));
+  vi.doMock("@/lib/supabase/server", () => ({
+    createSupabaseAuthServerClient: () => ({
+      auth: { mfa: { getAuthenticatorAssuranceLevel: vi.fn().mockResolvedValue({ data: { currentLevel: options.aal || "aal2", nextLevel: "aal2" }, error: null }) } },
+    }),
+  }));
 
   const route = await import("@/app/api/auth/mfa/reset/route");
   return { route, recordSecurityEvent, listFactors, deleteFactor };
@@ -256,6 +268,40 @@ describe("admin MFA hardening", () => {
     expect(deleteFactor).toHaveBeenCalledWith({ userId: "admin-1", id: "totp-verified" });
     expect(JSON.stringify(deleteFactor.mock.calls)).not.toContain("phone-verified");
     expect(recordSecurityEvent).toHaveBeenCalledWith(expect.objectContaining({ eventType: "MFA_RESET", success: true, userId: "admin-1" }));
+  });
+
+  it("refuses to remove a verified TOTP factor from a password-only (AAL1) session", async () => {
+    const { route, deleteFactor, recordSecurityEvent } = await loadMfaReset({ aal: "aal1" });
+
+    const response = await route.POST(resetRequest()) as Response;
+    const body = await response.json();
+
+    expect(response.status).toBe(403);
+    expect(body.code).toBe("MFA_REQUIRED");
+    expect(deleteFactor).not.toHaveBeenCalled();
+    expect(recordSecurityEvent).toHaveBeenCalledWith(expect.objectContaining({ eventType: "MFA_RESET", success: false, metadata: expect.objectContaining({ reason: "AAL2_REQUIRED" }) }));
+  });
+
+  it("lets an AAL1 session clear only an unfinished unverified enrollment", async () => {
+    const { route, deleteFactor } = await loadMfaReset({
+      aal: "aal1",
+      factors: [{ id: "totp-pending", factor_type: "totp", status: "unverified" }],
+    });
+
+    const response = await route.POST(resetRequest()) as Response;
+
+    expect(response.status).toBe(200);
+    expect(deleteFactor).toHaveBeenCalledWith({ userId: "admin-1", id: "totp-pending" });
+  });
+
+  it("rate limits MFA reset attempts", async () => {
+    const { route, deleteFactor } = await loadMfaReset({ rateLimited: true });
+
+    const response = await route.POST(resetRequest()) as Response;
+
+    expect(response.status).toBe(429);
+    expect(response.headers.get("Retry-After")).toBe("120");
+    expect(deleteFactor).not.toHaveBeenCalled();
   });
 
   it("blocks MFA reset when there is no authenticated admin session", async () => {

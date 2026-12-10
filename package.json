@@ -11,7 +11,8 @@
     "start": "next start",
     "lint": "eslint .",
     "test": "vitest run",
-    "admin:create": "node scripts/create-admin-user.mjs"
+    "admin:create": "node scripts/create-admin-user.mjs",
+    "admin:reset-mfa": "node scripts/admin-reset-mfa.mjs"
   },
   "dependencies": {
     "@react-email/components": "^1.0.12",
