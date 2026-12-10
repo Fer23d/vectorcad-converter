@@ -105,6 +105,26 @@ describe("security event infrastructure", () => {
     expect(decision).toMatchObject({ allowed: false, backend: "unavailable", degraded: true, reason: "RATE_LIMIT_BACKEND_UNAVAILABLE" });
   });
 
+  it("classifies Upstash NOPERM as a permission error without logging sensitive key values", async () => {
+    process.env.NODE_ENV = "production";
+    process.env.UPSTASH_REDIS_REST_URL = "https://redis.example.invalid";
+    process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify([
+      { error: "NOPERM this user has no permissions to run the 'incr' command or its subcommand" },
+      { result: 1 },
+    ]), { status: 200 })));
+
+    const decision = await consumeRateLimit("auth:login:ip:198.51.100.44", 5, 60_000, { failureMode: "closed" });
+    const logged = JSON.stringify(errorSpy.mock.calls);
+
+    expect(decision).toMatchObject({ allowed: false, backend: "unavailable", reason: "RATE_LIMIT_BACKEND_UNAVAILABLE" });
+    expect(logged).toContain("UPSTASH_PERMISSION_DENIED");
+    expect(logged).toContain("auth:login:ip");
+    expect(logged).not.toContain("198.51.100.44");
+    expect(logged).not.toContain("test-token");
+  });
+
   it("fails closed with backend unavailable for Redis HTTP errors", async () => {
     process.env.NODE_ENV = "production";
     process.env.UPSTASH_REDIS_REST_URL = "https://redis.example.invalid";

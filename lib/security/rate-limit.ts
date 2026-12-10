@@ -18,6 +18,7 @@ type RateLimitDiagnostics = {
   responseType?: string;
   responseBody?: unknown;
   parserReason?: string;
+  upstashErrorCode?: string;
 };
 
 const buckets = new Map<string, Bucket>();
@@ -39,7 +40,10 @@ function failureDecision(failureMode: RateLimitFailureMode, status?: number): Ra
 }
 
 function rateLimitCategory(key: string) {
-  return key.split(":")[0] || "unknown";
+  const parts = key.split(":").filter(Boolean);
+  if (parts[0] === "auth" && parts[1] && parts[2]) return parts.slice(0, 3).join(":");
+  if (parts[0] === "auth" && parts[1]) return parts.slice(0, 2).join(":");
+  return parts[0] || "unknown";
 }
 
 function sanitizeResponseBody(value: unknown): unknown {
@@ -72,6 +76,7 @@ async function reportUnavailable(reason: string, key: string, status?: number, d
     endpoint: diagnostics.endpoint || null,
     responseType: diagnostics.responseType || null,
     parserReason: diagnostics.parserReason || null,
+    upstashErrorCode: diagnostics.upstashErrorCode || classifyUpstashError(reason),
     responseBody: sanitizeResponseBody(diagnostics.responseBody),
   });
   await recordSecurityEvent({
@@ -85,9 +90,18 @@ async function reportUnavailable(reason: string, key: string, status?: number, d
       endpoint: diagnostics.endpoint || null,
       responseType: diagnostics.responseType || null,
       parserReason: diagnostics.parserReason || null,
+      upstashErrorCode: diagnostics.upstashErrorCode || classifyUpstashError(reason),
       environment: process.env.NODE_ENV || "unknown",
     },
   });
+}
+
+function classifyUpstashError(reason: string) {
+  if (/NOPERM/i.test(reason)) return "UPSTASH_PERMISSION_DENIED";
+  if (/HTTP|UNAVAILABLE/i.test(reason)) return "UPSTASH_HTTP_ERROR";
+  if (/JSON/i.test(reason)) return "UPSTASH_INVALID_JSON";
+  if (/PIPELINE|COUNT|INVALID|EMPTY/i.test(reason)) return "UPSTASH_INVALID_PIPELINE_RESPONSE";
+  return "UPSTASH_BACKEND_UNAVAILABLE";
 }
 
 function normalizeUpstashUrl(value: string) {
@@ -115,16 +129,20 @@ function upstashPipelineResults(value: unknown): Array<{ result?: unknown; error
   if (value && typeof value === "object" && Array.isArray((value as { result?: unknown }).result)) {
     return (value as { result: Array<{ result?: unknown; error?: unknown }> }).result;
   }
-  throw new Error("RATE_LIMIT_STORE_INVALID");
+  throw new Error("UPSTASH_INVALID_PIPELINE_RESPONSE");
 }
 
 function parseIncrementResult(value: unknown) {
   const results = upstashPipelineResults(value);
   const first = results[0];
-  if (!first) throw new Error("RATE_LIMIT_STORE_INVALID_EMPTY_PIPELINE");
-  if (first.error) throw new Error(`RATE_LIMIT_STORE_INVALID_PIPELINE_ERROR:${String(first.error).slice(0, 120)}`);
+  if (!first) throw new Error("UPSTASH_INVALID_PIPELINE_RESPONSE:EMPTY_PIPELINE");
+  if (first.error) {
+    const message = String(first.error).slice(0, 120);
+    const code = /NOPERM/i.test(message) ? "UPSTASH_PERMISSION_DENIED" : "UPSTASH_INVALID_PIPELINE_RESPONSE";
+    throw new Error(`${code}:${message}`);
+  }
   const count = Number(first.result);
-  if (!Number.isFinite(count)) throw new Error(`RATE_LIMIT_STORE_INVALID_COUNT:${typeof first.result}`);
+  if (!Number.isFinite(count)) throw new Error(`UPSTASH_INVALID_PIPELINE_RESPONSE:COUNT_${typeof first.result}`);
   return count;
 }
 
@@ -132,7 +150,7 @@ function parseJsonResponse(text: string) {
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    const error = new Error("RATE_LIMIT_STORE_INVALID_JSON") as Error & { responseBody?: string; responseType?: string };
+    const error = new Error("UPSTASH_INVALID_JSON") as Error & { responseBody?: string; responseType?: string };
     error.responseBody = text;
     error.responseType = "text";
     throw error;
@@ -165,6 +183,24 @@ export async function consumeRateLimit(key: string, limit: number, windowMs: num
       cache: "no-store",
     });
     const responseText = await response.text();
+    if (!response.ok) {
+      let responseBody: unknown = responseText;
+      let type = "text";
+      try {
+        responseBody = parseJsonResponse(responseText);
+        type = responseType(responseBody);
+      } catch {
+        responseBody = responseText;
+      }
+      const error = new Error("UPSTASH_HTTP_ERROR") as Error & RateLimitDiagnostics & { status?: number };
+      error.status = response.status;
+      error.endpoint = endpoint;
+      error.responseType = type;
+      error.responseBody = responseBody;
+      error.upstashErrorCode = "UPSTASH_HTTP_ERROR";
+      throw error;
+    }
+
     let parsedBody: unknown;
     try {
       parsedBody = parseJsonResponse(responseText);
@@ -175,14 +211,6 @@ export async function consumeRateLimit(key: string, limit: number, windowMs: num
       }
       throw error;
     }
-    if (!response.ok) {
-      const error = new Error("RATE_LIMIT_STORE_UNAVAILABLE") as Error & RateLimitDiagnostics & { status?: number };
-      error.status = response.status;
-      error.endpoint = endpoint;
-      error.responseType = responseType(parsedBody);
-      error.responseBody = parsedBody;
-      throw error;
-    }
     let count: number;
     try {
       count = parseIncrementResult(parsedBody);
@@ -191,6 +219,7 @@ export async function consumeRateLimit(key: string, limit: number, windowMs: num
         (error as RateLimitDiagnostics).endpoint = endpoint;
         (error as RateLimitDiagnostics).responseType = responseType(parsedBody);
         (error as RateLimitDiagnostics).responseBody = parsedBody;
+        (error as RateLimitDiagnostics).upstashErrorCode = classifyUpstashError(error instanceof Error ? error.message : "UNKNOWN");
       }
       throw error;
     }
@@ -204,6 +233,7 @@ export async function consumeRateLimit(key: string, limit: number, windowMs: num
       responseType: diagnostics.responseType,
       responseBody: diagnostics.responseBody,
       parserReason: error instanceof Error ? error.message : "UNKNOWN",
+      upstashErrorCode: diagnostics.upstashErrorCode || classifyUpstashError(error instanceof Error ? error.message : "UNKNOWN"),
     });
     if (process.env.NODE_ENV === "production") return failureDecision(failureMode, Number.isFinite(status) ? status : undefined);
     return consumeLocal(key, limit, windowMs);

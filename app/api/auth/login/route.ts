@@ -4,6 +4,7 @@ import { normalizeEmail } from "@/lib/auth/email-domain";
 import { getUserRole, isAdminRole } from "@/lib/admin";
 import { consumeRateLimit, requestAddress, type RateLimitDecision } from "@/lib/security/rate-limit";
 import { recordSecurityEvent } from "@/lib/security/security-events";
+import { secureLogger } from "@/lib/security/logger";
 import { createSupabaseAdminClient, createSupabaseAuthServerClient, isSupabaseAdminConfigured, isSupabaseServerConfigured } from "@/lib/supabase/server";
 import { getUserAccessStatus } from "@/lib/user-access";
 
@@ -52,14 +53,29 @@ function redisConfig() {
 async function redisPipeline(commands: unknown[][]) {
   const config = redisConfig();
   if (!config) return null;
-  const response = await fetch(`${config.url}/pipeline`, {
+  const endpoint = `${config.url}/pipeline`;
+  const response = await fetch(endpoint, {
     method: "POST",
     headers: { Authorization: `Bearer ${config.token}`, "Content-Type": "application/json" },
     body: JSON.stringify(commands),
     cache: "no-store",
   });
   if (!response.ok) throw new Error("AUTH_LOCK_STORE_UNAVAILABLE");
-  return await response.json() as Array<{ result?: unknown }>;
+  const result = await response.json() as Array<{ result?: unknown; error?: unknown }>;
+  const pipelineError = result.find((item) => item?.error)?.error;
+  if (pipelineError) {
+    const message = String(pipelineError).slice(0, 120);
+    secureLogger.error("[rate-limit] login lock backend unavailable", {
+      category: "auth:login:lock",
+      backend: "upstash",
+      endpoint,
+      responseType: "array",
+      upstashErrorCode: /NOPERM/i.test(message) ? "UPSTASH_PERMISSION_DENIED" : "UPSTASH_INVALID_PIPELINE_RESPONSE",
+      parserReason: message,
+    });
+    throw new Error("AUTH_LOCK_STORE_UNAVAILABLE");
+  }
+  return result;
 }
 
 async function hasActiveLock(keys: ReturnType<typeof loginKeys>) {
