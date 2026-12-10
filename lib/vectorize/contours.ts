@@ -1,4 +1,5 @@
 import { chaikin, joinNearbyPaths } from "@/lib/vectorize/geometry";
+import { traceSubpixelContours } from "@/lib/vectorize/subpixel";
 import { IMAGE_COORDINATE_SYSTEM, coordinateUnitFromDocumentUnit, transformArchitectureEntity, transformBimModel, transformEntity, transformPoint, transformProjectScale, transformTopology } from "@/lib/geometry/coordinate-transform";
 import type { CoordinateSystem } from "@/types/coordinate-system";
 import type { Point, VectorDocument, VectorPath, VectorSettings } from "@/types/vector";
@@ -58,16 +59,24 @@ function stitch(segments: Segment[]): Point[][] {
 }
 
 export function vectorizeBitmap(data: Uint8Array, width: number, height: number, settings: VectorSettings): VectorDocument {
-  const on = (x: number, y: number) => x >= 0 && y >= 0 && x < width && y < height && data[y * width + x] === 1;
-  const segments: Segment[] = [];
-  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-    if (!on(x, y)) continue;
-    if (!on(x, y - 1)) segments.push([{ x, y }, { x: x + 1, y }]);
-    if (!on(x + 1, y)) segments.push([{ x: x + 1, y }, { x: x + 1, y: y + 1 }]);
-    if (!on(x, y + 1)) segments.push([{ x: x + 1, y: y + 1 }, { x, y: y + 1 }]);
-    if (!on(x - 1, y)) segments.push([{ x, y: y + 1 }, { x, y }]);
+  let raw: Point[][];
+  if (settings.outputMode === "pixel") {
+    // "Pixel" output intentionally keeps the exact pixel edges.
+    const on = (x: number, y: number) => x >= 0 && y >= 0 && x < width && y < height && data[y * width + x] === 1;
+    const segments: Segment[] = [];
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      if (!on(x, y)) continue;
+      if (!on(x, y - 1)) segments.push([{ x, y }, { x: x + 1, y }]);
+      if (!on(x + 1, y)) segments.push([{ x: x + 1, y }, { x: x + 1, y: y + 1 }]);
+      if (!on(x, y + 1)) segments.push([{ x: x + 1, y: y + 1 }, { x, y: y + 1 }]);
+      if (!on(x - 1, y)) segments.push([{ x, y: y + 1 }, { x, y }]);
+    }
+    raw = stitch(segments);
+  } else {
+    // Smooth/CAD output: trace the sub-pixel iso-line so edges are not staircases.
+    const sigma = settings.mode === "precision" ? 0.6 : settings.outputMode === "cad" ? 0.9 : 0.75 + 0.15 * Math.max(0, settings.smoothIterations);
+    raw = traceSubpixelContours(data, width, height, sigma).map(loop => [...loop, loop[0]]);
   }
-  const raw = stitch(segments);
   const closed = raw.filter(path => key(path[0]) === key(path[path.length - 1]));
   const open = joinNearbyPaths(raw.filter(path => key(path[0]) !== key(path[path.length - 1])), settings.joinDistance);
   const tolerance = settings.outputMode === "pixel" ? 0 : settings.mode === "precision" ? settings.simplification * .4 : settings.outputMode === "cad" ? settings.simplification * 1.5 : settings.simplification;
@@ -77,7 +86,16 @@ export function vectorizeBitmap(data: Uint8Array, width: number, height: number,
       let isClosed = key(path[0]) === key(path[path.length - 1]);
       let points = isClosed ? path.slice(0, -1) : path;
       if (!isClosed && settings.closePaths && Math.hypot(points[0].x - points[points.length - 1].x, points[0].y - points[points.length - 1].y) <= settings.joinDistance) isClosed = true;
-      points = isClosed ? simplifyClosed(points, tolerance) : simplifyPath(points, tolerance);
+      const simplifyWith = (value: number) => isClosed ? simplifyClosed(points, value) : simplifyPath(points, value);
+      let simplified = simplifyWith(tolerance);
+      // Very thin features (1 px strokes) collapse under strong simplification; retry gently.
+      if (isClosed && tolerance > 0 && (simplified.length < 3 || polygonArea(simplified) < polygonArea(points) * .6)) {
+        const gentle = simplifyWith(tolerance * .3);
+        if (gentle.length >= 3) simplified = gentle;
+      }
+      // A closed outline thinner than the tolerance is really a line: keep it as an open stroke.
+      if (isClosed && simplified.length === 2) isClosed = false;
+      points = simplified;
       if (settings.outputMode !== "pixel" && settings.smoothIterations > 0) points = chaikin(points, isClosed, settings.smoothIterations);
       const layer: VectorPath["layer"] = polygonArea(points) > width * height * .002 ? "CONTOURS" : "DETAILS";
       return { points, closed: isClosed, curved: settings.outputMode === "smooth" && settings.smoothIterations > 0, layer };
