@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Box, ChevronDown, ChevronUp, Crosshair, Download, Eraser, ExternalLink, FileImage, Layers3, Maximize2, MousePointer2, RotateCcw, ScanLine, Settings2, Sparkles, Upload, WandSparkles, ZoomIn, ZoomOut } from "lucide-react";
+import { ArrowLeft, Box, ChevronDown, ChevronUp, Crosshair, Download, Eraser, ExternalLink, FileImage, Layers3, Maximize2, MousePointer2, RotateCcw, Ruler, ScanLine, Settings2, Sparkles, Upload, WandSparkles, ZoomIn, ZoomOut } from "lucide-react";
 import { useResizablePanel } from "@/components/hooks/use-resizable-panel";
 import { useResizableVerticalPanel } from "@/components/hooks/use-resizable-vertical-panel";
 import { useZoomPan } from "@/components/hooks/use-zoom-pan";
@@ -21,6 +21,7 @@ import type { RecognizedDimension } from "@/lib/ai/dimension-recognition";
 import type { LineIntelligenceMetrics } from "@/lib/vector/line-intelligence";
 import type { CadProcessingBenchmark, CadProcessingWorkerResponse } from "@/lib/workers/protocols";
 import { scaleDocument } from "@/lib/vectorize/contours";
+import { calibrateScale, calibrationErrorMessage, constrainToAxis, formatScale, pixelDistance, type ScalePoint } from "@/lib/geometry/scale-calibration";
 import { generateSvg } from "@/lib/exporters/svg";
 import { countDxfEntities, generateDxf } from "@/lib/exporters/dxf";
 import { routeDocumentGeometry } from "@/lib/exporters/export-entity-router";
@@ -163,6 +164,17 @@ function AiAnalysisOverlay({ elements, threshold, selectedIndex, onSelect }: { e
   </div>;
 }
 
+function CalibrationOverlay({ width, height, points, zoom, onPoint }: { width: number; height: number; points: ScalePoint[]; zoom: number; onPoint: (event: React.PointerEvent<HTMLDivElement>) => void }) {
+  const radius = 6 / Math.max(zoom, 0.05);
+  const stroke = 2 / Math.max(zoom, 0.05);
+  return <div onPointerDown={onPoint} onWheel={event => event.stopPropagation()} className="absolute inset-0 z-30 cursor-crosshair" style={{ touchAction: "none" }} aria-label="Marque dois pontos para calibrar a escala">
+    <svg viewBox={`0 0 ${width} ${height}`} className="pointer-events-none absolute inset-0 h-full w-full overflow-visible">
+      {points.length === 2 && <line x1={points[0].x} y1={points[0].y} x2={points[1].x} y2={points[1].y} stroke="#ff8a3d" strokeWidth={stroke} strokeDasharray={`${stroke * 4} ${stroke * 3}`} />}
+      {points.map((point, index) => <g key={index}><circle cx={point.x} cy={point.y} r={radius} fill="#ff8a3d33" stroke="#ff8a3d" strokeWidth={stroke} /><line x1={point.x - radius * 1.8} y1={point.y} x2={point.x + radius * 1.8} y2={point.y} stroke="#ff8a3d" strokeWidth={stroke / 2} /><line x1={point.x} y1={point.y - radius * 1.8} x2={point.x} y2={point.y + radius * 1.8} stroke="#ff8a3d" strokeWidth={stroke / 2} /></g>)}
+    </svg>
+  </div>;
+}
+
 function DimensionOverlay({ dimensions, threshold, selectedIndex, onSelect }: { dimensions: RecognizedDimension[]; threshold: number; selectedIndex: number | null; onSelect: (index: number) => void }) {
   return <div className="pointer-events-none absolute inset-0 z-10">
     {dimensions.map((dimension, index) => dimension.confidence >= threshold && <button key={dimension.id} type="button" onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); onSelect(index); }} className="pointer-events-auto absolute border-2 border-[#ff8a3d] bg-[#ff8a3d]/10 text-left" style={{ left: `${dimension.boundingBox.x}px`, top: `${dimension.boundingBox.y}px`, width: `${Math.max(dimension.boundingBox.width, 12)}px`, height: `${Math.max(dimension.boundingBox.height, 10)}px`, boxShadow: selectedIndex === index ? "0 0 0 2px #ff8a3d" : undefined }} title={`${dimension.value} ${dimension.unit} · ${Math.round(dimension.confidence * 100)}%`}><span className="absolute left-0 top-full mt-0.5 whitespace-nowrap rounded bg-[#07100a]/90 px-1 py-0.5 text-[8px] font-bold text-[#ffb27d]">{dimension.value} {dimension.unit} · {dimension.orientation}</span></button>)}
@@ -231,6 +243,10 @@ export function VectorCadApp({ onUsageChange, initialData, onProjectChange, proj
   const [unit, setUnit] = useState<Unit>(initialData?.unit || "mm");
   const [realWidth, setRealWidth] = useState(initialData?.realWidth || 100);
   const [realHeight, setRealHeight] = useState(initialData?.realHeight || 100);
+  const [calibrating, setCalibrating] = useState(false);
+  const [calibrationPoints, setCalibrationPoints] = useState<ScalePoint[]>([]);
+  const [calibrationDistance, setCalibrationDistance] = useState("");
+  const [calibrationError, setCalibrationError] = useState("");
   const [locked, setLocked] = useState(initialData?.locked ?? true);
   const [activeView, setActiveView] = useState<"original" | "processed" | "vector">(initialData?.activeView || "vector");
   const [dragging, setDragging] = useState(false);
@@ -849,6 +865,44 @@ export function VectorCadApp({ onUsageChange, initialData, onProjectChange, proj
   const sourceHeight = sourceRaster?.height || source?.height || 0;
   const hasSource = Boolean(source || sourceRaster);
   const updateWidth = (v: number) => { setRealWidth(v); if (locked && sourceWidth && sourceHeight) setRealHeight(Number((v * sourceHeight / sourceWidth).toFixed(2))); };
+  const calibrationWidth = doc?.sourceWidth || 0;
+  const calibrationHeight = doc?.sourceHeight || 0;
+  const unitsPerPixel = calibrationWidth ? realWidth / calibrationWidth : 0;
+  const startCalibration = () => {
+    if (!doc || unit === "px") return;
+    setCalibrating(true);
+    setCalibrationPoints([]);
+    setCalibrationDistance("");
+    setCalibrationError("");
+    setMessage("Calibração: clique no primeiro ponto da medida conhecida. Segure Shift para travar na horizontal/vertical.");
+  };
+  const cancelCalibration = () => { setCalibrating(false); setCalibrationPoints([]); setCalibrationError(""); };
+  const handleCalibrationPoint = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.stopPropagation();
+    event.preventDefault();
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height || !calibrationWidth || !calibrationHeight) return;
+    const raw = {
+      x: Math.min(calibrationWidth, Math.max(0, (event.clientX - rect.left) / rect.width * calibrationWidth)),
+      y: Math.min(calibrationHeight, Math.max(0, (event.clientY - rect.top) / rect.height * calibrationHeight)),
+    };
+    setCalibrationError("");
+    setCalibrationPoints(previous => {
+      if (previous.length === 1) return [previous[0], event.shiftKey ? constrainToAxis(previous[0], raw) : raw];
+      return [raw];
+    });
+  };
+  const applyCalibration = () => {
+    if (calibrationPoints.length !== 2) return;
+    const distance = Number(calibrationDistance.replace(",", "."));
+    const result = calibrateScale({ pointA: calibrationPoints[0], pointB: calibrationPoints[1], realDistance: distance, sourceWidth: calibrationWidth, sourceHeight: calibrationHeight });
+    if (!result.ok) { setCalibrationError(calibrationErrorMessage(result.error)); return; }
+    setRealWidth(result.value.realWidth);
+    setRealHeight(result.value.realHeight);
+    setCalibrating(false);
+    setCalibrationPoints([]);
+    setMessage(`Escala calibrada: ${formatScale(result.value.unitsPerPixel, unit)} · desenho com ${result.value.realWidth} × ${result.value.realHeight} ${unit}.`);
+  };
   const updateHeight = (v: number) => { setRealHeight(v); if (locked && sourceWidth && sourceHeight) setRealWidth(Number((v * sourceWidth / sourceHeight).toFixed(2))); };
   const getCanvasPoint = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = event.currentTarget;
@@ -1298,6 +1352,7 @@ export function VectorCadApp({ onUsageChange, initialData, onProjectChange, proj
             {!isEraserMode && activeView === "vector" && <VectorInspectionOverlay doc={doc} showContours={showPreviewContours} showLayers={showPreviewLayers} onSelect={(path, index) => setSelectedPreviewPath({ path, index })} />}
             {!isEraserMode && activeView === "vector" && showPreviewTexts && <div className="pointer-events-none absolute inset-0">{detectedTexts.map((text, index) => <button key={`${text.text}-${index}`} type="button" className="pointer-events-auto absolute border border-[#ff8a3d] bg-[#ff8a3d]/10 text-[8px] text-[#c95d27]" style={{ left: text.x, top: text.y, width: Math.max(8, text.width), height: Math.max(8, text.height) }} title={`${text.text} · confiança ${Math.round(text.confidence * 100)}%`}><span className="absolute left-0 top-full whitespace-nowrap bg-white px-1">{text.text}</span></button>)}</div>}
             {!isEraserMode && showAiOverlay && aiAnalysis && <><AiAnalysisOverlay elements={aiAnalysis.elements || []} threshold={aiConfidenceThreshold} selectedIndex={selectedAiElement} onSelect={index => { setSelectedAiElement(index); const selected = aiAnalysis.elements?.[index]; const textIndex = selected ? aiAnalysis.texts.findIndex(text => text.value === selected.name && text.position.x === selected.position.x && text.position.y === selected.position.y) : -1; setSelectedAiText(textIndex >= 0 ? textIndex : null); }} /><DimensionOverlay dimensions={aiAnalysis.detectedDimensions || []} threshold={aiConfidenceThreshold} selectedIndex={selectedAiDimension} onSelect={setSelectedAiDimension} /></>}
+            {calibrating && doc && <CalibrationOverlay width={doc.sourceWidth} height={doc.sourceHeight} points={calibrationPoints} zoom={viewer.zoom} onPoint={handleCalibrationPoint} />}
           </div>
         </div>
         </div>
@@ -1320,6 +1375,21 @@ export function VectorCadApp({ onUsageChange, initialData, onProjectChange, proj
           <label className="text-[10px] uppercase tracking-wider text-[#77867e]">Unidade de saída</label><div className="grid grid-cols-3 gap-1">{(["mm", "cm", "px"] as Unit[]).map(u => <button key={u} onClick={() => setUnit(u)} className={`rounded-md py-2 text-xs font-bold ${unit === u ? "bg-[#b7f34a] text-[#0c150e]" : "bg-[#18201c] text-[#8f9d95]"}`}>{u}</button>)}</div>
           <div className="grid grid-cols-2 gap-2"><label className="text-[10px] text-[#8d9a93]">Largura<input className="mt-1 w-full" type="number" min="0.1" value={realWidth} onChange={e => updateWidth(+e.target.value)} /></label><label className="text-[10px] text-[#8d9a93]">Altura<input className="mt-1 w-full" type="number" min="0.1" value={realHeight} onChange={e => updateHeight(+e.target.value)} /></label></div>
           <Toggle label="Manter proporção" checked={locked} onChange={setLocked} />
+          <div className="rounded-lg border border-[#34413b] bg-[#101613] p-3 text-[10px]">
+            <div className="flex items-center gap-2 font-bold text-[#e7eee9]"><Ruler size={13} /> Calibrar escala por medida conhecida</div>
+            {!calibrating ? <>
+              <p className="mt-1 leading-4 text-[#829087]">Marque dois pontos de uma medida que você conhece (uma cota, uma régua, uma peça) e informe a distância real. A largura e a altura são calculadas sozinhas.</p>
+              <button type="button" onClick={startCalibration} disabled={!doc || unit === "px"} className="mt-2 w-full rounded-md bg-[#b7f34a] py-2 text-[10px] font-black text-[#0c150e] disabled:cursor-not-allowed disabled:opacity-40">Calibrar escala</button>
+              {unit === "px" && <p className="mt-1 text-[#c9a227]">Escolha mm ou cm para calibrar.</p>}
+              {!doc && <p className="mt-1 text-[#829087]">Vetorize uma imagem primeiro.</p>}
+            </> : <>
+              <p className="mt-1 leading-4 text-[#ffb27a]">{calibrationPoints.length === 0 ? "1. Clique no primeiro ponto da medida." : calibrationPoints.length === 1 ? "2. Clique no segundo ponto. Shift trava na horizontal/vertical." : `Medida marcada: ${Math.round(pixelDistance(calibrationPoints[0], calibrationPoints[1]))} px. Informe o tamanho real.`}</p>
+              {calibrationPoints.length === 2 && <div className="mt-2 flex items-center gap-2"><input className="min-w-0 flex-1" type="text" inputMode="decimal" placeholder={`Distância real (${unit})`} value={calibrationDistance} onChange={event => setCalibrationDistance(event.target.value)} onKeyDown={event => { if (event.key === "Enter") applyCalibration(); }} autoFocus /><button type="button" onClick={applyCalibration} className="rounded-md bg-[#b7f34a] px-3 py-2 font-black text-[#0c150e]">Aplicar</button></div>}
+              {calibrationError && <p role="alert" className="mt-1 text-[#ff8a7a]">{calibrationError}</p>}
+              <button type="button" onClick={cancelCalibration} className="mt-2 w-full rounded-md border border-[#34413b] py-1.5 text-[#aab8b0]">Cancelar</button>
+            </>}
+            <div className="mt-2 border-t border-[#26312c] pt-2 text-[#8d9a93]">Escala atual: <b className="text-[#e8efeb]">{formatScale(unitsPerPixel, unit)}</b></div>
+          </div>
         </Section>
         <Section title="Resumo do vetor" icon={<Layers3 size={14} />}><Stat label="Caminhos" value={pathCount} /><Stat label="Pontos editáveis" value={pointCount} /><Stat label="Layer principal" value="CONTOURS" /><Stat label="Dimensão" value={`${realWidth} × ${realHeight} ${unit}`} /><Stat label="Redução CAD" value={`${cleanupStats.reductionPercent}%`} /><div className="mt-2 text-[9px] text-[#829087]">Antes: {cleanupStats.beforePoints} pontos · Depois: {cleanupStats.afterPoints} pontos · {cleanupStats.beforePaths} → {cleanupStats.afterPaths} caminhos</div></Section>
         <div className="mt-5 rounded-xl border border-[#38483f] bg-[#151e19] p-3 text-[10px] leading-5 text-[#aab7b0]"><b className="text-[#b7f34a]">Contornos contínuos</b><br />O DXF usa LWPOLYLINEs editáveis, suavizadas e organizadas em layers.</div>
