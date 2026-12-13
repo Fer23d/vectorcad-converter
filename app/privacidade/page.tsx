@@ -36,6 +36,10 @@ const sections = [
     title: "Exclusão de dados",
     text: "O usuário pode solicitar exclusão de dados pessoais e projetos vinculados à sua conta. Algumas informações podem ser mantidas temporariamente quando necessárias para cumprimento legal, segurança, auditoria ou prevenção a fraude.",
   },
+  {
+    title: "Contato de privacidade",
+    text: `Para exercer seus direitos previstos na LGPD, solicitar exclusão de dados ou tirar dúvidas sobre privacidade, escreva para privacidade.gruposhiftcore@gmail.com.`,
+  },
 ];
 
 export default function PrivacidadePage() {

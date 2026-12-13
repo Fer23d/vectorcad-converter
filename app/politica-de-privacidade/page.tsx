@@ -13,7 +13,7 @@ const sections = [
   ["Arquivos enviados", "Imagens enviadas para conversão são usadas para gerar previews, SVG, DXF e recursos relacionados ao projeto. O usuário é responsável pelos arquivos enviados e declara possuir autorização para utilização desses arquivos."],
   ["Pagamentos", "Pagamentos podem ser processados por parceiros como o Mercado Pago. Dados sensíveis de cartão não são armazenados diretamente pelo vetorcad."],
   ["Publicidade", "Podemos usar Google AdSense apenas em páginas públicas com conteúdo editorial. Áreas privadas como dashboard, editor, perfil e admin não devem carregar anúncios do Google."],
-  ["Contato", "Para dúvidas sobre privacidade, use a página de contato do site."],
+  ["Contato", "Para dúvidas sobre privacidade, exercício de direitos da LGPD ou exclusão de dados, escreva para privacidade.gruposhiftcore@gmail.com."],
 ];
 
 export default function PrivacyPage() {

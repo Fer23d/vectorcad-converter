@@ -12,6 +12,7 @@ export const metadata: Metadata = {
 
 const contactBlocks = [
   { icon: Mail, label: "Email", title: "contato@vetorcad.com.br", text: "Envie sua dúvida diretamente para nossa equipe." },
+  { icon: Mail, label: "Privacidade", title: "privacidade.gruposhiftcore@gmail.com", text: "Solicitações de LGPD, exclusão de dados e dúvidas sobre privacidade." },
   { icon: MessageCircle, label: "Suporte", title: "Ajuda com a plataforma", text: "Orientação sobre utilização, vetorização e arquivos CAD." },
   { icon: Building2, label: "Empresas", title: "Implantação e soluções", text: "Condições e fluxos para equipes técnicas e operações." },
 ];
